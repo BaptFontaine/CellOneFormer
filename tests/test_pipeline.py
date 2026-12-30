@@ -209,3 +209,47 @@ def test_stitcher_tta_consensus_fusion():
     assert len(kept_masks) == 1
     assert label_matrix[20, 20] == 1
     assert label_matrix[70, 70] == 0
+
+
+def test_stitcher_preserves_large_100x_cells_when_max_area_none():
+    # Simulates a large 100x brightfield leukocyte (250x250 = 62,500 px)
+    stitcher = TileStitcher(iou_threshold=0.5, min_area=15, max_area=None)
+    big_crop = np.ones((250, 250), dtype=bool)
+    tile_results = [
+        {
+            "masks": [(50, 300, 50, 300, big_crop)],
+            "scores": [0.90],
+            "coords": (0, 512, 0, 512),
+        }
+    ]
+    label_matrix, _ = stitcher.stitch_tile_predictions(512, 512, tile_results, return_masks=False)
+    assert int(label_matrix.max()) == 1
+    assert int((label_matrix == 1).sum()) == 62500
+
+
+def test_project_scaled_tile_results_half_scale():
+    from src.inference.predict import project_scaled_tile_results
+
+    # 40x40 mask in 0.5x image -> 80x80 = 6400 px mask in full-res 1024x1024 image
+    crop_half = np.ones((40, 40), dtype=bool)
+    scaled_results = [
+        {
+            "masks": [(100, 140, 120, 160, crop_half)],
+            "scores": [0.85],
+            "coords": (0, 512, 0, 512),
+        }
+    ]
+    proj = project_scaled_tile_results(
+        scaled_results,
+        scale_y=2.0,
+        scale_x=2.0,
+        orig_h=1024,
+        orig_w=1024,
+        min_full_area=1000,
+    )
+    assert len(proj) == 1
+    assert proj[0]["coords"] == (0, 1024, 0, 1024)
+    py1, py2, px1, px2, up_crop = proj[0]["masks"][0]
+    assert (py1, py2, px1, px2) == (200, 280, 240, 320)
+    assert up_crop.shape == (80, 80)
+    assert int(up_crop.sum()) == 6400

@@ -288,7 +288,7 @@ def validate_epoch_metrics(
     val_loader: DataLoader,
     device: torch.device,
     score_thresh: float = 0.25,
-    max_area: int = 25000,
+    max_area: Optional[int] = None,
     max_batches: int = 25,
 ) -> Dict[str, float]:
     """Computes mean F1@0.5, Precision@0.5, Recall@0.5, and PQ@0.5 on validation tiles."""
@@ -539,7 +539,8 @@ def main():
 
     grad_accum_steps = args.gradient_accumulation_steps or max(1, int(cfg["training"].get("gradient_accumulation_steps", 1)))
     eval_every = args.eval_every or max(1, int(cfg["training"].get("eval_every_epochs", 1)))
-    max_cell_area = int(cfg["data"].get("max_cell_area", 25000))
+    raw_max_area = cfg["data"].get("max_cell_area", None)
+    max_cell_area = int(raw_max_area) if (raw_max_area is not None and int(raw_max_area) > 0) else None
     patience = int(cfg["training"].get("early_stopping_patience", 10))
 
     start_epoch = 1

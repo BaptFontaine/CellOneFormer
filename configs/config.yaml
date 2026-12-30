@@ -12,7 +12,7 @@ data:
   tile_size: 512                   # Size of square patches (H, W)
   tile_overlap: 96                 # Overlap in pixels between adjacent tiles (covers larger cells)
   min_cell_area: 15                # Filter out spurious cell masks < N pixels
-  max_cell_area: 25000             # Filter out giant spurious background artifacts > N pixels (allows large BF/DIC cells)
+  max_cell_area: null              # Optional upper area cap in pixels (null = unlimited, required for 100x brightfield cells)
   percentile_norm: true            # Robust 1%-99% percentile normalization for multi-modal microscopy
   apply_clahe: false               # Optional adaptive histogram equalization
   modalities:                      # Multi-modality microscope types from the challenge
@@ -51,4 +51,5 @@ inference:
   iou_threshold_stitch: 0.5        # Soft-IoU threshold to deduplicate cells across seams
   score_threshold: 0.25            # Minimum confidence threshold for instance prediction (adjusted for fine-tuned queries)
   gaussian_seam_weighting: true    # Weight central tile predictions higher than border predictions
-  tta: false                       # Enable Test-Time Augmentation (horizontal/vertical flips)
+  tta: false                       # Enable Test-Time Augmentation (horizontal/vertical flips with consensus WMF)
+  multiscale: false                # Enable 0.5x + 1.0x multi-scale inference for large cells (e.g., 100x brightfield)

@@ -72,6 +72,7 @@ def run_segmentation(
     tile_overlap: int,
     apply_clahe: bool,
     use_tta: bool,
+    use_multiscale: bool,
     pixel_size_um: float,
 ) -> Tuple[Optional[np.ndarray], str, list, Optional[str], Optional[str]]:
     if not image_path:
@@ -89,9 +90,10 @@ def run_segmentation(
         score_thresh=score_threshold,
         stitch_iou=stitch_iou,
         min_area=int(min_area),
-        max_area=int(max_area),
+        max_area=int(max_area) if (max_area is not None and int(max_area) > 0) else None,
         tile_overlap=int(tile_overlap),
         use_tta=use_tta,
+        use_multiscale=use_multiscale,
         return_masks=False,
     )
 
@@ -140,12 +142,13 @@ def build_app() -> gr.Blocks:
                 iou_sl = gr.Slider(0.10, 0.90, value=0.50, step=0.05, label="Seuil Soft-IoU Stitching")
                 with gr.Row():
                     min_area_num = gr.Number(value=15, label="Aire min (px)", precision=0)
-                    max_area_num = gr.Number(value=25000, label="Aire max (px)", precision=0)
+                    max_area_num = gr.Number(value=0, label="Aire max (px, 0 = illimité)", precision=0)
                 overlap_sl = gr.Slider(32, 192, value=96, step=16, label="Recouvrement des tuiles (px)")
                 pixel_um_num = gr.Number(value=0.0, label="Taille pixel (µm, 0 = désactivé)")
                 with gr.Row():
                     clahe_chk = gr.Checkbox(value=False, label="Appliquer CLAHE")
-                    tta_chk = gr.Checkbox(value=False, label="Test-Time Augmentation (TTA)")
+                    tta_chk = gr.Checkbox(value=False, label="TTA (Consensus)")
+                    ms_chk = gr.Checkbox(value=False, label="Multi-échelle (0.5× + 1×)")
                 run_btn = gr.Button("Lancer la segmentation", variant="primary")
 
             with gr.Column(scale=2):
@@ -175,6 +178,7 @@ def build_app() -> gr.Blocks:
                 overlap_sl,
                 clahe_chk,
                 tta_chk,
+                ms_chk,
                 pixel_um_num,
             ],
             outputs=[overlay_out, summary_out, table_out, mask_dl, csv_dl],

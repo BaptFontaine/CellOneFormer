@@ -43,6 +43,7 @@ def parse_args():
     parser.add_argument("--max-area", type=int, default=None)
     parser.add_argument("--pixel-size-um", type=float, default=None, help="Physical pixel size (um/px)")
     parser.add_argument("--tta", action="store_true", help="Enable flip TTA")
+    parser.add_argument("--multiscale", action="store_true", help="Enable 0.5x + 1.0x multi-scale inference")
     parser.add_argument("--max-images", type=int, default=None, help="Optional cap on number of images to process")
     return parser.parse_args()
 
@@ -96,6 +97,7 @@ def main():
             min_area=args.min_area,
             max_area=args.max_area,
             use_tta=args.tta if args.tta else None,
+            use_multiscale=args.multiscale if args.multiscale else None,
             return_masks=False,
         )
 

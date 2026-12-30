@@ -161,7 +161,7 @@ class CellOneFormerModule(nn.Module):
         threshold: float = 0.25,
         mask_threshold: float = 0.5,
         min_area: int = 15,
-        max_area: Optional[int] = 25000,
+        max_area: Optional[int] = None,
         return_crops: bool = False,
         fill_holes: bool = True,
     ) -> List[Dict[str, Any]]:
@@ -176,6 +176,7 @@ class CellOneFormerModule(nn.Module):
         from scipy.ndimage import binary_fill_holes
 
         batch_size = outputs.class_queries_logits.shape[0]
+        effective_max_area = int(max_area) if (max_area is not None and int(max_area) > 0) else None
         results = []
 
         for b in range(batch_size):
@@ -230,7 +231,7 @@ class CellOneFormerModule(nn.Module):
                 num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(bin_mask_np, connectivity=8)
                 for comp_id in range(1, num_labels):
                     comp_area = int(stats[comp_id, cv2.CC_STAT_AREA])
-                    if comp_area < min_area or (max_area is not None and comp_area > max_area):
+                    if comp_area < min_area or (effective_max_area is not None and comp_area > effective_max_area):
                         continue
 
                     bw = int(stats[comp_id, cv2.CC_STAT_WIDTH])

@@ -20,14 +20,14 @@ class TileStitcher:
         self,
         iou_threshold: float = 0.5,
         min_area: int = 15,
-        max_area: Optional[int] = 25000,
+        max_area: Optional[int] = None,
         gaussian_seam_weighting: bool = True,
         tile_overlap: int = 0,
         tta_consensus_min_score: float = 0.65,
     ):
         self.iou_threshold = iou_threshold
         self.min_area = min_area
-        self.max_area = max_area
+        self.max_area = max_area if (max_area is not None and int(max_area) > 0) else None
         self.gaussian_seam_weighting = gaussian_seam_weighting
         self.tile_overlap = max(0, int(tile_overlap))
         self.tta_consensus_min_score = float(tta_consensus_min_score)

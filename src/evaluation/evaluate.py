@@ -59,6 +59,7 @@ def parse_args():
     parser.add_argument("--min-area", type=int, default=None, help="Override minimum cell area (px)")
     parser.add_argument("--max-area", type=int, default=None, help="Override maximum cell area (px)")
     parser.add_argument("--tta", action="store_true", help="Enable Test-Time Augmentation")
+    parser.add_argument("--multiscale", action="store_true", help="Enable 0.5x + 1.0x multi-scale inference")
     parser.add_argument("--max-images", type=int, default=None, help="Optional cap on evaluated images")
     parser.add_argument(
         "--modality-csv",
@@ -225,7 +226,8 @@ def evaluate_checkpoint(
     score_th = args.score_threshold if args.score_threshold is not None else float(cfg["inference"].get("score_threshold", 0.25))
     stitch_iou = args.stitch_iou if args.stitch_iou is not None else float(cfg["inference"].get("iou_threshold_stitch", 0.5))
     min_area = args.min_area if args.min_area is not None else int(cfg["data"].get("min_cell_area", 15))
-    max_area = args.max_area if args.max_area is not None else int(cfg["data"].get("max_cell_area", 25000))
+    raw_max_area = args.max_area if args.max_area is not None else cfg["data"].get("max_cell_area", None)
+    max_area = int(raw_max_area) if (raw_max_area is not None and int(raw_max_area) > 0) else None
 
     per_image_rows: List[Dict[str, Any]] = []
     cached_for_errors: List[Tuple[float, Path, np.ndarray, np.ndarray, np.ndarray]] = []
@@ -248,6 +250,7 @@ def evaluate_checkpoint(
             min_area=min_area,
             max_area=max_area,
             use_tta=args.tta if args.tta else None,
+            use_multiscale=args.multiscale if args.multiscale else None,
             return_masks=False,
         )
         elapsed = time.perf_counter() - t0
@@ -315,6 +318,7 @@ def evaluate_checkpoint(
             "min_area": min_area,
             "max_area": max_area,
             "tta": bool(args.tta),
+            "multiscale": bool(args.multiscale),
         },
         "overall": aggregate_rows(per_image_rows),
         "by_modality": {k: aggregate_rows(v) for k, v in sorted(by_modality.items())},

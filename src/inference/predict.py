@@ -48,6 +48,7 @@ def parse_args():
     parser.add_argument("--max-area", type=int, default=None, help="Maximum cell area in pixels")
     parser.add_argument("--tile-overlap", type=int, default=None, help="Tile overlap in pixels")
     parser.add_argument("--tta", action="store_true", help="Enable Test-Time Augmentation (flips)")
+    parser.add_argument("--multiscale", action="store_true", help="Enable 0.5x + 1.0x multi-scale inference for large cells (e.g. 100x brightfield)")
     parser.add_argument("--morphometry", action="store_true", help="Export per-cell morphometry CSV")
     parser.add_argument("--pixel-size-um", type=float, default=None, help="Optional pixel size in micrometers for calibrated area")
     return parser.parse_args()
@@ -140,7 +141,7 @@ def infer_tiles_batched(
     batch_size: int,
     score_thresh: float,
     min_area: int,
-    max_area: Optional[int] = 25000,
+    max_area: Optional[int] = None,
     return_crops: bool = False,
 ) -> list:
     """
@@ -237,6 +238,71 @@ def infer_tiles_batched(
     return tile_results
 
 
+def project_scaled_tile_results(
+    scaled_results: List[Dict[str, Any]],
+    scale_y: float,
+    scale_x: float,
+    orig_h: int,
+    orig_w: int,
+    min_full_area: int = 1000,
+    score_scale: float = 0.98,
+    view_id: int = 0,
+) -> List[Dict[str, Any]]:
+    """
+    Projects tile predictions from a downscaled image (e.g. 0.5x) back to full-resolution
+    coordinates without allocating full-frame boolean arrays.
+    """
+    projected = []
+    for res in scaled_results:
+        sy1, sy2, sx1, sx2 = res["coords"]
+        fy1 = max(0, int(round(sy1 * scale_y)))
+        fy2 = min(orig_h, int(round(sy2 * scale_y)))
+        fx1 = max(0, int(round(sx1 * scale_x)))
+        fx2 = min(orig_w, int(round(sx2 * scale_x)))
+        full_tile_h = fy2 - fy1
+        full_tile_w = fx2 - fx1
+        if full_tile_h <= 0 or full_tile_w <= 0:
+            continue
+
+        proj_masks = []
+        proj_scores = []
+        for m, sc in zip(res.get("masks", []), res.get("scores", [])):
+            if isinstance(m, tuple) and len(m) == 5:
+                ly1, ly2, lx1, lx2, crop = m
+                py1 = max(0, int(round(ly1 * scale_y)))
+                py2 = min(full_tile_h, max(py1 + 1, int(round(ly2 * scale_y))))
+                px1 = max(0, int(round(lx1 * scale_x)))
+                px2 = min(full_tile_w, max(px1 + 1, int(round(lx2 * scale_x))))
+                up_crop = cv2.resize(
+                    crop.astype(np.uint8),
+                    (px2 - px1, py2 - py1),
+                    interpolation=cv2.INTER_NEAREST,
+                ).astype(bool)
+                if int(up_crop.sum()) < min_full_area:
+                    continue
+                proj_masks.append((py1, py2, px1, px2, up_crop))
+                proj_scores.append(float(sc) * score_scale)
+            else:
+                up_mask = cv2.resize(
+                    m.astype(np.uint8),
+                    (full_tile_w, full_tile_h),
+                    interpolation=cv2.INTER_NEAREST,
+                ).astype(bool)
+                if int(up_mask.sum()) < min_full_area:
+                    continue
+                proj_masks.append(up_mask)
+                proj_scores.append(float(sc) * score_scale)
+
+        if proj_masks:
+            projected.append({
+                "masks": proj_masks,
+                "scores": proj_scores,
+                "coords": (fy1, fy2, fx1, fx2),
+                "view_id": view_id,
+            })
+    return projected
+
+
 def predict_full_image(
     image: np.ndarray,
     model_module: CellOneFormerModule,
@@ -249,10 +315,11 @@ def predict_full_image(
     tile_overlap: Optional[int] = None,
     batch_size: Optional[int] = None,
     use_tta: Optional[bool] = None,
+    use_multiscale: Optional[bool] = None,
     return_masks: bool = True,
 ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     """
-    Runs end-to-end tiled inference + optional TTA + Soft-IoU stitching on an RGB image.
+    Runs end-to-end tiled inference + optional 0.5x multi-scale pass + optional TTA + Soft-IoU stitching.
     Returns (label_matrix, kept_masks).
     """
     orig_h, orig_w = image.shape[:2]
@@ -261,10 +328,12 @@ def predict_full_image(
     bs = int(batch_size or cfg["inference"].get("batch_size", 4))
     s_th = float(score_thresh if score_thresh is not None else cfg["inference"].get("score_threshold", 0.25))
     min_a = int(min_area if min_area is not None else cfg["data"].get("min_cell_area", 15))
-    max_a = int(max_area if max_area is not None else cfg["data"].get("max_cell_area", 25000))
+    raw_max_a = max_area if max_area is not None else cfg["data"].get("max_cell_area", None)
+    max_a = int(raw_max_a) if (raw_max_a is not None and int(raw_max_a) > 0) else None
     st_iou = float(stitch_iou if stitch_iou is not None else cfg["inference"].get("iou_threshold_stitch", 0.5))
     gaussian_seam = bool(cfg["inference"].get("gaussian_seam_weighting", True))
     tta = bool(use_tta if use_tta is not None else cfg["inference"].get("tta", False))
+    multiscale = bool(use_multiscale if use_multiscale is not None else cfg["inference"].get("multiscale", False))
 
     tiler = SlidingWindowTiler(tile_size=tile_size, tile_overlap=overlap, min_cell_area=min_a)
     tiles = tiler.tile_image_and_mask(image)
@@ -277,6 +346,35 @@ def predict_full_image(
     )
     for res in tile_results:
         res["view_id"] = 0
+
+    if multiscale and max(orig_h, orig_w) >= int(tile_size * 1.25):
+        half_h = max(1, orig_h // 2)
+        half_w = max(1, orig_w // 2)
+        half_img = cv2.resize(image, (half_w, half_h), interpolation=cv2.INTER_AREA)
+        half_tiles = tiler.tile_image_and_mask(half_img)
+        half_results = infer_tiles_batched(
+            half_tiles,
+            model_module,
+            device,
+            task_key,
+            bs,
+            s_th,
+            max(8, min_a // 4),
+            None,
+            return_crops=True,
+        )
+        tile_results.extend(
+            project_scaled_tile_results(
+                half_results,
+                scale_y=orig_h / float(half_h),
+                scale_x=orig_w / float(half_w),
+                orig_h=orig_h,
+                orig_w=orig_w,
+                min_full_area=max(min_a, 1000),
+                score_scale=0.98,
+                view_id=0,
+            )
+        )
 
     if tta:
         for view_idx, flip_mode in enumerate(("hflip", "vflip"), start=1):
@@ -363,6 +461,7 @@ def main():
         tile_overlap=args.tile_overlap,
         batch_size=args.batch_size,
         use_tta=args.tta if args.tta else None,
+        use_multiscale=args.multiscale if args.multiscale else None,
         return_masks=False,
     )
 
