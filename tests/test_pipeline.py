@@ -10,6 +10,7 @@ from src.utils.metrics import (
     compute_challenge_benchmark_metrics,
     compute_challenge_benchmark_metrics_from_labels,
     compute_iou_matrix,
+    create_error_overlay,
     evaluate_instances_at_threshold,
 )
 from src.utils.morphometry import extract_cell_morphometry, summarize_morphometry
@@ -103,3 +104,108 @@ def test_label_metrics_match_mask_metrics():
     assert np.isclose(m_masks["AP@75"], m_labels["AP@75"])
     assert np.isclose(m_masks["mAP@[50:95]"], m_labels["mAP@[50:95]"])
     assert np.isclose(m_masks["F1"], m_labels["F1"])
+    assert np.isclose(m_masks["PQ_50"], m_labels["PQ_50"])
+    assert np.isclose(m_masks["Recall_50"], m_labels["Recall_50"])
+
+
+def test_metrics_ap_pq_splits_merges():
+    gt_label = np.zeros((100, 100), dtype=np.int32)
+    gt_label[10:30, 10:30] = 1  # Cell 1 (split into 2 preds)
+    gt_label[50:70, 10:30] = 2  # Cell 2 (missed FN)
+
+    pred_label = np.zeros((100, 100), dtype=np.int32)
+    pred_label[10:30, 10:20] = 1  # Half of GT 1
+    pred_label[10:30, 20:30] = 2  # Other half of GT 1
+    pred_label[75:95, 75:95] = 3  # Pure FP
+
+    m = compute_challenge_benchmark_metrics_from_labels(pred_label, gt_label)
+    assert m["TP_50"] == 1
+    assert m["FP_50"] == 2
+    assert m["FN_50"] == 1
+    assert np.isclose(m["Precision_50"], 1.0 / 3.0)
+    assert np.isclose(m["Recall_50"], 0.5)
+    assert np.isclose(m["AP_50"], 1.0 / 4.0)  # TP / (TP + FP + FN)
+    assert m["splits"] == 1
+    assert m["merges"] == 0
+    assert np.isclose(m["PQ_50"], m["SQ_50"] * m["RQ_50"])
+
+    img = np.zeros((100, 100, 3), dtype=np.uint8)
+    overlay = create_error_overlay(img, pred_label, gt_label, iou_threshold=0.5)
+    assert overlay.shape == (100, 100, 3)
+    assert overlay.dtype == np.uint8
+
+
+def test_stitcher_filters_truncated_interior_border():
+    stitcher = TileStitcher(iou_threshold=0.5, min_area=5, tile_overlap=64)
+    # Tile 1 covers (0..100, 0..100) of a (100, 160) image -> right edge x=100 is an interior seam.
+    # A small truncated mask at x=[85..100] inside tile 1's outer overlap strip should be dropped,
+    # while tile 2 (60..160) keeps the full cell cleanly.
+    trunc_mask = np.zeros((100, 100), dtype=bool)
+    trunc_mask[40:55, 85:100] = True  # touches right interior seam (lx2=100, lx1=85 >= 100-32)
+
+    full_mask = np.zeros((100, 100), dtype=bool)
+    full_mask[40:55, 25:55] = True  # global x=[85..115], away from seams in tile 2
+
+    tile_results = [
+        {"masks": [trunc_mask], "scores": [0.99], "coords": (0, 100, 0, 100)},
+        {"masks": [full_mask], "scores": [0.80], "coords": (0, 100, 60, 160)},
+    ]
+    label_matrix, _ = stitcher.stitch_tile_predictions(100, 160, tile_results, return_masks=False)
+    assert int(label_matrix.max()) == 1
+    # Full cell area (15 * 30 = 450) should be preserved, not overwritten by truncated piece
+    assert int((label_matrix == 1).sum()) == 450
+
+
+def test_dataset_empty_tile_has_no_fake_circle(tmp_path):
+    import cv2
+    from src.dataset.dataset_loader import CellOneFormerDataset
+
+    img_dir = tmp_path / "images"
+    msk_dir = tmp_path / "masks"
+    img_dir.mkdir()
+    msk_dir.mkdir()
+
+    cv2.imwrite(str(img_dir / "tile0.png"), np.zeros((64, 64, 3), dtype=np.uint8))
+    cv2.imwrite(str(msk_dir / "tile0_mask.png"), np.zeros((64, 64), dtype=np.uint16))
+
+    class DummyProcessor:
+        image_processor = None
+        tokenizer = None
+
+    ds = CellOneFormerDataset(
+        images_dir=str(img_dir),
+        masks_dir=str(msk_dir),
+        processor=DummyProcessor(),
+        is_train=True,
+    )
+    item = ds[0]
+    assert "mask_labels" not in item
+
+
+def test_stitcher_tta_consensus_fusion():
+    stitcher = TileStitcher(iou_threshold=0.5, min_area=5, tta_consensus_min_score=0.65)
+
+    # Cell A detected across all 3 TTA views (slightly shifted masks -> should fuse cleanly into 1 cell)
+    m_a0 = np.zeros((100, 100), dtype=bool)
+    m_a0[10:30, 10:30] = True
+    m_a1 = np.zeros((100, 100), dtype=bool)
+    m_a1[11:31, 10:30] = True
+    m_a2 = np.zeros((100, 100), dtype=bool)
+    m_a2[10:30, 11:31] = True
+
+    # Weak single-view hallucination (only in view 1, score=0.35 < 0.65 -> should be rejected)
+    m_fp = np.zeros((100, 100), dtype=bool)
+    m_fp[60:80, 60:80] = True
+
+    tile_results = [
+        {"masks": [m_a0], "scores": [0.80], "coords": (0, 100, 0, 100), "view_id": 0},
+        {"masks": [m_a1, m_fp], "scores": [0.78, 0.35], "coords": (0, 100, 0, 100), "view_id": 1},
+        {"masks": [m_a2], "scores": [0.82], "coords": (0, 100, 0, 100), "view_id": 2},
+    ]
+
+    label_matrix, kept_masks = stitcher.stitch_tile_predictions(100, 100, tile_results, return_masks=True)
+    # Only consensus Cell A survives; single-view weak FP is rejected
+    assert int(label_matrix.max()) == 1
+    assert len(kept_masks) == 1
+    assert label_matrix[20, 20] == 1
+    assert label_matrix[70, 70] == 0

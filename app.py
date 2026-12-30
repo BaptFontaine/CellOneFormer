@@ -92,6 +92,7 @@ def run_segmentation(
         max_area=int(max_area),
         tile_overlap=int(tile_overlap),
         use_tta=use_tta,
+        return_masks=False,
     )
 
     overlay = create_overlay(image, label_matrix)
@@ -139,7 +140,7 @@ def build_app() -> gr.Blocks:
                 iou_sl = gr.Slider(0.10, 0.90, value=0.50, step=0.05, label="Seuil Soft-IoU Stitching")
                 with gr.Row():
                     min_area_num = gr.Number(value=15, label="Aire min (px)", precision=0)
-                    max_area_num = gr.Number(value=8000, label="Aire max (px)", precision=0)
+                    max_area_num = gr.Number(value=25000, label="Aire max (px)", precision=0)
                 overlap_sl = gr.Slider(32, 192, value=96, step=16, label="Recouvrement des tuiles (px)")
                 pixel_um_num = gr.Number(value=0.0, label="Taille pixel (µm, 0 = désactivé)")
                 with gr.Row():

@@ -20,13 +20,55 @@ class TileStitcher:
         self,
         iou_threshold: float = 0.5,
         min_area: int = 15,
-        max_area: Optional[int] = 8000,
+        max_area: Optional[int] = 25000,
         gaussian_seam_weighting: bool = True,
+        tile_overlap: int = 0,
+        tta_consensus_min_score: float = 0.65,
     ):
         self.iou_threshold = iou_threshold
         self.min_area = min_area
         self.max_area = max_area
         self.gaussian_seam_weighting = gaussian_seam_weighting
+        self.tile_overlap = max(0, int(tile_overlap))
+        self.tta_consensus_min_score = float(tta_consensus_min_score)
+
+    def _is_truncated_interior_border_mask(
+        self,
+        ly1: int,
+        ly2: int,
+        lx1: int,
+        lx2: int,
+        y1_v: int,
+        y2_v: int,
+        x1_v: int,
+        x2_v: int,
+        full_height: int,
+        full_width: int,
+    ) -> bool:
+        """
+        Returns True if a mask is truncated along an *interior* tile seam (not a global image border)
+        and lies completely within the outer half of the overlap strip, where the neighboring tile
+        sees the full untruncated cell.
+        """
+        if self.tile_overlap <= 4:
+            return False
+        half_ov = self.tile_overlap // 2
+        valid_h = y2_v - y1_v
+        valid_w = x2_v - x1_v
+
+        # Top interior seam
+        if y1_v > 0 and ly1 <= 1 and ly2 <= half_ov:
+            return True
+        # Bottom interior seam
+        if y2_v < full_height and ly2 >= valid_h - 1 and ly1 >= valid_h - half_ov:
+            return True
+        # Left interior seam
+        if x1_v > 0 and lx1 <= 1 and lx2 <= half_ov:
+            return True
+        # Right interior seam
+        if x2_v < full_width and lx2 >= valid_w - 1 and lx1 >= valid_w - half_ov:
+            return True
+        return False
 
     @staticmethod
     def _compute_center_weight_from_coords(ys: np.ndarray, xs: np.ndarray, tile_h: int, tile_w: int) -> float:
@@ -68,12 +110,14 @@ class TileStitcher:
         all_bboxes = []
         all_areas = []
         all_scores = []
+        all_views = []
 
         # 1. Store each candidate mask as a tight bounding-box crop (avoids N x H x W RAM explosion)
         for res in tile_results:
             y1, y2, x1, x2 = res["coords"]
             masks = res.get("masks", [])
             scores = res.get("scores", [])
+            view_id = int(res.get("view_id", 0))
 
             target_h = y2 - y1
             target_w = x2 - x1
@@ -103,6 +147,10 @@ class TileStitcher:
                         score *= self._compute_center_weight_from_coords(ys, xs, valid_h, valid_w)
                     ty1, ty2 = int(ys.min()), int(ys.max()) + 1
                     tx1, tx2 = int(xs.min()), int(xs.max()) + 1
+                    if self._is_truncated_interior_border_mask(
+                        ty1, ty2, tx1, tx2, y1_v, y2_v, x1_v, x2_v, full_height, full_width
+                    ):
+                        continue
                     by1, by2 = ty1 + y1_v, ty2 + y1_v
                     bx1, bx2 = tx1 + x1_v, tx2 + x1_v
                     tight_crop = sub_crop[ty1 - cy1 : ty2 - cy1, tx1 - cx1 : tx2 - cx1].copy()
@@ -128,6 +176,10 @@ class TileStitcher:
 
                     ly1, ly2 = int(ys.min()), int(ys.max()) + 1
                     lx1, lx2 = int(xs.min()), int(xs.max()) + 1
+                    if self._is_truncated_interior_border_mask(
+                        ly1, ly2, lx1, lx2, y1_v, y2_v, x1_v, x2_v, full_height, full_width
+                    ):
+                        continue
                     by1, by2 = ly1 + y1_v, ly2 + y1_v
                     bx1, bx2 = lx1 + x1_v, lx2 + x1_v
                     tight_crop = cropped_mask[ly1:ly2, lx1:lx2].copy()
@@ -136,18 +188,23 @@ class TileStitcher:
                 all_bboxes.append((by1, by2, bx1, bx2))
                 all_areas.append(mask_area)
                 all_scores.append(score)
+                all_views.append(view_id)
 
         if len(all_crops) == 0:
             empty_masks = np.empty((0, full_height, full_width), dtype=bool) if return_masks else None
             return np.zeros((full_height, full_width), dtype=np.int32), empty_masks
 
+        distinct_views = set(all_views)
+        num_views = len(distinct_views)
+        use_wmf = num_views > 1
+
         all_scores_arr = np.array(all_scores)
 
         # 2. Sort by confidence descending
         order = np.argsort(-all_scores_arr)
-        keep_indices = []
+        kept_entries = []  # list of (fused_score, bbox, tight_crop)
 
-        # 3. Spatial-grid Soft-IoU suppression across tile seams (O(N) instead of O(N^2))
+        # 3. Spatial-grid Soft-IoU suppression (or Weighted Mask Fusion when multi-view TTA is active)
         bucket_size = 128
         grid = defaultdict(list)
         for pos, idx in enumerate(order):
@@ -162,10 +219,10 @@ class TileStitcher:
             if suppressed[idx_i]:
                 continue
 
-            keep_indices.append(idx_i)
             crop_i = all_crops[idx_i]
             by1_i, by2_i, bx1_i, bx2_i = all_bboxes[idx_i]
             area_i = all_areas[idx_i]
+            cluster_indices = [idx_i]
 
             seen_pos = set()
             for gy in range(by1_i // bucket_size, (by2_i - 1) // bucket_size + 1):
@@ -199,14 +256,55 @@ class TileStitcher:
 
                         if iou >= self.iou_threshold or io_min >= 0.65:
                             suppressed[idx_j] = True
+                            if use_wmf:
+                                cluster_indices.append(idx_j)
+
+            if not use_wmf:
+                kept_entries.append((all_scores[idx_i], all_bboxes[idx_i], crop_i))
+                continue
+
+            # Consensus Weighted Mask Fusion across TTA views
+            cluster_views = {all_views[m] for m in cluster_indices}
+            n_matched_views = len(cluster_views)
+            if num_views >= 3 and n_matched_views == 1 and all_scores[idx_i] < self.tta_consensus_min_score:
+                # Reject weak single-view hallucinations not confirmed by any flipped view
+                continue
+
+            if len(cluster_indices) == 1:
+                consensus_boost = 0.65 + 0.35 * (n_matched_views / num_views)
+                kept_entries.append((all_scores[idx_i] * consensus_boost, all_bboxes[idx_i], crop_i))
+            else:
+                uy1 = min(all_bboxes[m][0] for m in cluster_indices)
+                uy2 = max(all_bboxes[m][1] for m in cluster_indices)
+                ux1 = min(all_bboxes[m][2] for m in cluster_indices)
+                ux2 = max(all_bboxes[m][3] for m in cluster_indices)
+                acc = np.zeros((uy2 - uy1, ux2 - ux1), dtype=np.float32)
+                w_sum = 0.0
+                for m in cluster_indices:
+                    my1, my2, mx1, mx2 = all_bboxes[m]
+                    w_m = max(1e-4, float(all_scores[m]))
+                    acc[my1 - uy1 : my2 - uy1, mx1 - ux1 : mx2 - ux1] += w_m * all_crops[m]
+                    w_sum += w_m
+                fused_bin = (acc / w_sum) >= 0.5
+                ys_f, xs_f = np.nonzero(fused_bin)
+                if len(ys_f) < self.min_area or (self.max_area is not None and len(ys_f) > self.max_area):
+                    continue
+                fy1, fy2 = int(ys_f.min()), int(ys_f.max()) + 1
+                fx1, fx2 = int(xs_f.min()), int(xs_f.max()) + 1
+                fused_crop = fused_bin[fy1:fy2, fx1:fx2].copy()
+                fused_bbox = (uy1 + fy1, uy1 + fy2, ux1 + fx1, ux1 + fx2)
+                mean_score = w_sum / len(cluster_indices)
+                consensus_boost = 0.65 + 0.35 * (n_matched_views / num_views)
+                kept_entries.append((mean_score * consensus_boost, fused_bbox, fused_crop))
+
+        if use_wmf:
+            kept_entries.sort(key=lambda e: e[0], reverse=True)
 
         # 4. Construct integer label matrix: highest-confidence masks claim pixels first (no overlap overwrite)
         label_matrix = np.zeros((full_height, full_width), dtype=np.int32)
         kept_bbox_crops = []
         cell_id = 1
-        for idx in keep_indices:
-            by1, by2, bx1, bx2 = all_bboxes[idx]
-            crop = all_crops[idx]
+        for _, (by1, by2, bx1, bx2), crop in kept_entries:
             roi = label_matrix[by1:by2, bx1:bx2]
             unclaimed = crop & (roi == 0)
             if int(unclaimed.sum()) >= self.min_area:

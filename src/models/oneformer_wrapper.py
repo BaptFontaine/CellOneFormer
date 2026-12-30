@@ -161,17 +161,19 @@ class CellOneFormerModule(nn.Module):
         threshold: float = 0.25,
         mask_threshold: float = 0.5,
         min_area: int = 15,
-        max_area: Optional[int] = 8000,
+        max_area: Optional[int] = 25000,
         return_crops: bool = False,
+        fill_holes: bool = True,
     ) -> List[Dict[str, Any]]:
         """
         Direct transformer query decoding into binary instance masks (or tight bbox crops
         when return_crops=True to avoid per-tile full-frame allocations).
         Uses Mask2Former/OneFormer mask-confidence weighting (cls_score * mask_ness),
-        connected-component splitting, and border-strip / solidity filtering.
+        connected-component splitting, optional hole filling, and border-strip / solidity filtering.
         """
         import cv2
         import numpy as np
+        from scipy.ndimage import binary_fill_holes
 
         batch_size = outputs.class_queries_logits.shape[0]
         results = []
@@ -243,6 +245,8 @@ class CellOneFormerModule(nn.Module):
                         continue
 
                     crop_mask = (labels[by : by + bh, bx : bx + bw] == comp_id)
+                    if fill_holes and bh > 2 and bw > 2:
+                        crop_mask = binary_fill_holes(crop_mask)
                     # Check solidity (area / convex hull area) for large sprawling blobs
                     if comp_area > 250:
                         cnts, _ = cv2.findContours(crop_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)

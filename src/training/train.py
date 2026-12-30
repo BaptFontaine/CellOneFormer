@@ -12,10 +12,12 @@ import sys
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import argparse
+import csv
+import random
 import yaml
 import glob
 from pathlib import Path
-from typing import List, Tuple, Optional
+from typing import Dict, List, Tuple, Optional
 
 # Add project root to sys.path so 'from src...' always resolves cleanly
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -139,6 +141,8 @@ def tile_and_save_split(
     tiler: SlidingWindowTiler,
     is_dry_run: bool = False,
     max_samples: Optional[int] = None,
+    percentile_norm: bool = True,
+    apply_clahe: bool = False,
 ) -> int:
     """Slices a list of (image, mask) pairs into tiles and writes them to disk."""
     out_img_dir = output_split_dir / "images"
@@ -149,14 +153,17 @@ def tile_and_save_split(
     if is_dry_run:
         pairs = pairs[:2]
     elif max_samples is not None and max_samples > 0:
-        import random
         pairs = list(pairs)
         random.Random(42).shuffle(pairs)
         pairs = pairs[:max_samples]
 
     tile_count = 0
     for img_path, mask_path in tqdm(pairs, desc=f"Tiling {output_split_dir.name}"):
-        img = load_microscopy_image(str(img_path))
+        img = load_microscopy_image(
+            str(img_path),
+            percentile_norm=percentile_norm,
+            apply_clahe=apply_clahe,
+        )
         mask = load_instance_mask(str(mask_path)) if (mask_path and mask_path.exists()) else None
 
         tiles = tiler.tile_image_and_mask(img, mask)
@@ -237,6 +244,9 @@ def prepare_tiled_data(cfg, is_dry_run=False):
         min_cell_area=cfg["data"]["min_cell_area"],
     )
 
+    percentile_norm = bool(cfg["data"].get("percentile_norm", True))
+    apply_clahe = bool(cfg["data"].get("apply_clahe", False))
+
     # Tile training set
     max_train = cfg["data"].get("max_train_samples", None)
     n_train_tiles = tile_and_save_split(
@@ -245,6 +255,8 @@ def prepare_tiled_data(cfg, is_dry_run=False):
         tiler,
         is_dry_run=is_dry_run,
         max_samples=max_train,
+        percentile_norm=percentile_norm,
+        apply_clahe=apply_clahe,
     )
     print(f"[Setup] Generated {n_train_tiles} training tiles.")
 
@@ -257,21 +269,31 @@ def prepare_tiled_data(cfg, is_dry_run=False):
             tiler,
             is_dry_run=is_dry_run,
             max_samples=max_val,
+            percentile_norm=percentile_norm,
+            apply_clahe=apply_clahe,
         )
         print(f"[Setup] Generated {n_val_tiles} validation/tuning tiles.")
 
 
-def validate_epoch_f1(
+def set_global_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def validate_epoch_metrics(
     model_module: CellOneFormerModule,
     val_loader: DataLoader,
     device: torch.device,
-    score_thresh: float = 0.2,
-    max_area: int = 8000,
+    score_thresh: float = 0.25,
+    max_area: int = 25000,
     max_batches: int = 25,
-) -> float:
-    """Computes mean F1@0.5 score on validation tiles."""
+) -> Dict[str, float]:
+    """Computes mean F1@0.5, Precision@0.5, Recall@0.5, and PQ@0.5 on validation tiles."""
     model_module.eval()
-    f1_scores = []
+    f1_scores, prec_scores, rec_scores, pq_scores = [], [], [], []
 
     with torch.inference_mode():
         for b_idx, batch in enumerate(val_loader):
@@ -308,8 +330,32 @@ def validate_epoch_f1(
                 pred_m = np.array(pred_dict["masks"], dtype=bool) if len(pred_dict["masks"]) > 0 else np.empty((0, h_t, w_t), dtype=bool)
                 res = evaluate_instances_at_threshold(pred_m, gt_t, iou_threshold=0.5)
                 f1_scores.append(res["f1"])
+                prec_scores.append(res["precision"])
+                rec_scores.append(res["recall"])
+                pq_scores.append(res["pq"])
 
-    return float(np.mean(f1_scores)) if len(f1_scores) > 0 else 0.0
+    if not f1_scores:
+        return {"f1": 0.0, "precision": 0.0, "recall": 0.0, "pq": 0.0}
+    return {
+        "f1": float(np.mean(f1_scores)),
+        "precision": float(np.mean(prec_scores)),
+        "recall": float(np.mean(rec_scores)),
+        "pq": float(np.mean(pq_scores)),
+    }
+
+
+def validate_epoch_f1(
+    model_module: CellOneFormerModule,
+    val_loader: DataLoader,
+    device: torch.device,
+    score_thresh: float = 0.25,
+    max_area: int = 25000,
+    max_batches: int = 25,
+) -> float:
+    """Backwards-compatible helper returning mean F1@0.5 on validation tiles."""
+    return validate_epoch_metrics(
+        model_module, val_loader, device, score_thresh=score_thresh, max_area=max_area, max_batches=max_batches
+    )["f1"]
 
 
 def main():
@@ -317,6 +363,9 @@ def main():
 
     with open(args.config, "r") as f:
         cfg = yaml.safe_load(f)
+
+    seed = int(cfg.get("project", {}).get("seed", 42))
+    set_global_seed(seed)
 
     epochs = args.epochs or cfg["training"]["epochs"]
     batch_size = args.batch_size or cfg["training"]["batch_size"]
@@ -481,10 +530,16 @@ def main():
 
     output_dir = Path(cfg["training"]["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir = Path(cfg["training"].get("logs_dir", "logs"))
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    history_csv = logs_dir / "training_history.csv"
+    if not history_csv.exists():
+        with open(history_csv, "w", newline="", encoding="utf-8") as hf:
+            csv.writer(hf).writerow(["epoch", "train_loss", "val_f1", "val_precision", "val_recall", "val_pq", "decoder_lr"])
 
     grad_accum_steps = args.gradient_accumulation_steps or max(1, int(cfg["training"].get("gradient_accumulation_steps", 1)))
     eval_every = args.eval_every or max(1, int(cfg["training"].get("eval_every_epochs", 1)))
-    max_cell_area = int(cfg["data"].get("max_cell_area", 8000))
+    max_cell_area = int(cfg["data"].get("max_cell_area", 25000))
     patience = int(cfg["training"].get("early_stopping_patience", 10))
 
     start_epoch = 1
@@ -530,6 +585,19 @@ def main():
 
     epochs_no_improve = 0
     nan_batches = 0
+
+    wandb_run = None
+    if cfg["training"].get("use_wandb", False):
+        try:
+            import wandb
+
+            wandb_run = wandb.init(
+                project=cfg.get("project", {}).get("name", "cell-segmentation-oneformer"),
+                name=cfg.get("project", {}).get("experiment_name", "oneformer-run"),
+                config=cfg,
+            )
+        except Exception as exc:
+            print(f"[Warning] W&B enabled in config but failed to initialize: {exc}")
 
     for epoch in range(start_epoch, epochs + 1):
         model_module.train()
@@ -598,19 +666,47 @@ def main():
 
         val_f1_str = ""
         val_f1 = -1.0
+        val_metrics = None
         evaluated = False
         if val_loader is not None and (epoch % eval_every == 0 or epoch == epochs):
-            val_f1 = validate_epoch_f1(
+            val_metrics = validate_epoch_metrics(
                 model_module,
                 val_loader,
                 device,
-                score_thresh=cfg["inference"].get("score_threshold", 0.2),
+                score_thresh=cfg["inference"].get("score_threshold", 0.25),
                 max_area=max_cell_area,
             )
-            val_f1_str = f" | Val F1@0.5: {val_f1:.4f}"
+            val_f1 = val_metrics["f1"]
+            val_f1_str = (
+                f" | Val F1@0.5: {val_f1:.4f} "
+                f"(P: {val_metrics['precision']:.3f}, R: {val_metrics['recall']:.3f}, PQ: {val_metrics['pq']:.3f})"
+            )
             evaluated = True
 
-        print(f"[Epoch {epoch}/{epochs}] Average Loss: {avg_loss:.4f}{val_f1_str} | Decoder LR: {optimizer.param_groups[-1]['lr']:.6f}")
+        decoder_lr = float(optimizer.param_groups[-1]["lr"])
+        print(f"[Epoch {epoch}/{epochs}] Average Loss: {avg_loss:.4f}{val_f1_str} | Decoder LR: {decoder_lr:.6f}")
+
+        with open(history_csv, "a", newline="", encoding="utf-8") as hf:
+            csv.writer(hf).writerow([
+                epoch,
+                round(avg_loss, 6),
+                round(val_metrics["f1"], 4) if val_metrics else "",
+                round(val_metrics["precision"], 4) if val_metrics else "",
+                round(val_metrics["recall"], 4) if val_metrics else "",
+                round(val_metrics["pq"], 4) if val_metrics else "",
+                f"{decoder_lr:.8f}",
+            ])
+
+        if wandb_run is not None:
+            log_payload = {"epoch": epoch, "train/loss": avg_loss, "train/decoder_lr": decoder_lr}
+            if val_metrics is not None:
+                log_payload.update({
+                    "val/f1_50": val_metrics["f1"],
+                    "val/precision_50": val_metrics["precision"],
+                    "val/recall_50": val_metrics["recall"],
+                    "val/pq_50": val_metrics["pq"],
+                })
+            wandb_run.log(log_payload, step=epoch)
 
         # Save checkpoint if F1 improved or training loss improved
         is_better = (val_f1 > best_f1) if evaluated else (avg_loss < best_loss)
@@ -650,6 +746,9 @@ def main():
         if patience > 0 and epochs_no_improve >= patience:
             print(f"[Training] Early stopping triggered after {patience} evaluations without improvement.")
             break
+
+    if wandb_run is not None:
+        wandb_run.finish()
 
     print("[Training] Remote training finished successfully.")
 

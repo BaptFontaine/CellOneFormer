@@ -73,22 +73,66 @@ def _metrics_from_matched_ious(
     iou_threshold: float,
 ) -> Dict[str, float]:
     if n_preds == 0 and n_gts == 0:
-        return {"precision": 1.0, "recall": 1.0, "f1": 1.0, "tp": 0, "fp": 0, "fn": 0}
+        return {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "ap": 1.0,
+            "sq": 1.0,
+            "rq": 1.0,
+            "pq": 1.0,
+            "tp": 0,
+            "fp": 0,
+            "fn": 0,
+        }
     if n_preds == 0:
-        return {"precision": 0.0, "recall": 0.0, "f1": 0.0, "tp": 0, "fp": 0, "fn": n_gts}
+        return {
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "ap": 0.0,
+            "sq": 0.0,
+            "rq": 0.0,
+            "pq": 0.0,
+            "tp": 0,
+            "fp": 0,
+            "fn": n_gts,
+        }
     if n_gts == 0:
-        return {"precision": 0.0, "recall": 0.0, "f1": 0.0, "tp": 0, "fp": n_preds, "fn": 0}
+        return {
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "ap": 0.0,
+            "sq": 0.0,
+            "rq": 0.0,
+            "pq": 0.0,
+            "tp": 0,
+            "fp": n_preds,
+            "fn": 0,
+        }
 
-    tp = int(np.sum(matched_ious >= iou_threshold))
+    tp_mask = matched_ious >= iou_threshold
+    tp = int(np.sum(tp_mask))
     fp = n_preds - tp
     fn = n_gts - tp
     precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
     recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
     f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
+    # Standard cell-segmentation AP (DSB2018 / StarDist / Cellpose): TP / (TP + FP + FN)
+    ap = tp / (tp + fp + fn) if (tp + fp + fn) > 0 else 0.0
+    # Panoptic Quality: SQ (mean IoU of TPs) * RQ (F1)
+    sq = float(np.mean(matched_ious[tp_mask])) if tp > 0 else 0.0
+    rq = float(f1)
+    pq = sq * rq
     return {
         "precision": float(precision),
         "recall": float(recall),
         "f1": float(f1),
+        "ap": float(ap),
+        "sq": float(sq),
+        "rq": float(rq),
+        "pq": float(pq),
         "tp": tp,
         "fp": fp,
         "fn": fn,
@@ -134,6 +178,21 @@ def compute_iou_matrix_from_labels(pred_label: np.ndarray, gt_label: np.ndarray)
     return iou_matrix
 
 
+def _count_splits_and_merges(iou_matrix: np.ndarray, overlap_thresh: float = 0.15) -> Tuple[int, int]:
+    """
+    Estimates over-segmentation (splits: >=2 predictions overlapping one GT cell)
+    and under-segmentation (merges: one prediction overlapping >=2 GT cells).
+    """
+    if iou_matrix.size == 0:
+        return 0, 0
+    significant = iou_matrix >= overlap_thresh
+    preds_per_gt = significant.sum(axis=0)
+    gts_per_pred = significant.sum(axis=1)
+    splits = int(np.sum(preds_per_gt >= 2))
+    merges = int(np.sum(gts_per_pred >= 2))
+    return splits, merges
+
+
 def _benchmark_from_iou_matrix(iou_matrix: np.ndarray) -> Dict[str, float]:
     n_preds, n_gts = iou_matrix.shape
     if n_preds > 0 and n_gts > 0:
@@ -146,24 +205,36 @@ def _benchmark_from_iou_matrix(iou_matrix: np.ndarray) -> Dict[str, float]:
     metrics_at_75 = _metrics_from_matched_ious(matched_ious, n_preds, n_gts, 0.75)
 
     thresholds = np.arange(0.50, 1.00, 0.05)
-    f1_scores = [
-        _metrics_from_matched_ious(matched_ious, n_preds, n_gts, float(thresh))["f1"]
-        for thresh in thresholds
-    ]
+    f1_scores = []
+    ap_scores = []
+    for thresh in thresholds:
+        m = _metrics_from_matched_ious(matched_ious, n_preds, n_gts, float(thresh))
+        f1_scores.append(m["f1"])
+        ap_scores.append(m["ap"])
+
+    splits, merges = _count_splits_and_merges(iou_matrix)
 
     return {
-        "AP_50": metrics_at_50["precision"],
-        "AP@50": metrics_at_50["precision"],
-        "AP_75": metrics_at_75["precision"],
-        "AP@75": metrics_at_75["precision"],
+        "Precision_50": metrics_at_50["precision"],
+        "Recall_50": metrics_at_50["recall"],
         "F1_50": metrics_at_50["f1"],
         "F1": metrics_at_50["f1"],
+        "F1_75": metrics_at_75["f1"],
+        "AP_50": metrics_at_50["ap"],
+        "AP@50": metrics_at_50["ap"],
+        "AP_75": metrics_at_75["ap"],
+        "AP@75": metrics_at_75["ap"],
+        "PQ_50": metrics_at_50["pq"],
+        "SQ_50": metrics_at_50["sq"],
+        "RQ_50": metrics_at_50["rq"],
         "mean_f1": float(np.mean(f1_scores)),
-        "mAP_50_95": float(np.mean(f1_scores)),
-        "mAP@[50:95]": float(np.mean(f1_scores)),
+        "mAP_50_95": float(np.mean(ap_scores)),
+        "mAP@[50:95]": float(np.mean(ap_scores)),
         "TP_50": metrics_at_50["tp"],
         "FP_50": metrics_at_50["fp"],
         "FN_50": metrics_at_50["fn"],
+        "splits": splits,
+        "merges": merges,
     }
 
 
@@ -218,3 +289,68 @@ def compute_challenge_benchmark_metrics_from_labels(
     """
     iou_matrix = compute_iou_matrix_from_labels(pred_label, gt_label)
     return _benchmark_from_iou_matrix(iou_matrix)
+
+
+def create_error_overlay(
+    image: np.ndarray,
+    pred_label: np.ndarray,
+    gt_label: np.ndarray,
+    iou_threshold: float = 0.50,
+    alpha: float = 0.45,
+) -> np.ndarray:
+    """
+    Renders a diagnostic RGB overlay comparing predicted instances against ground truth:
+      - Green : True Positive (matched pred with IoU >= iou_threshold)
+      - Red   : False Positive (unmatched pred or IoU < iou_threshold)
+      - Blue  : False Negative (missed ground-truth cell)
+    """
+    if image.ndim == 2:
+        vis = np.stack([image] * 3, axis=-1).astype(np.float32)
+    else:
+        vis = image[..., :3].astype(np.float32).copy()
+
+    p_flat, n_preds = _relabel_contiguous_1d(pred_label)
+    g_flat, n_gts = _relabel_contiguous_1d(gt_label)
+    p_map = p_flat.reshape(pred_label.shape)
+    g_map = g_flat.reshape(gt_label.shape)
+
+    iou_matrix = compute_iou_matrix_from_labels(p_map, g_map)
+    tp_pred_ids = set()
+    tp_gt_ids = set()
+    if n_preds > 0 and n_gts > 0:
+        row_ind, col_ind = linear_sum_assignment(-iou_matrix)
+        for r, c in zip(row_ind, col_ind):
+            if iou_matrix[r, c] >= iou_threshold:
+                tp_pred_ids.add(int(r) + 1)
+                tp_gt_ids.add(int(c) + 1)
+
+    color_layer = np.zeros_like(vis)
+    mask_any = np.zeros(pred_label.shape, dtype=bool)
+
+    # Missed GT cells (Blue)
+    if n_gts > 0:
+        gt_lut = np.zeros(n_gts + 1, dtype=bool)
+        for gid in range(1, n_gts + 1):
+            if gid not in tp_gt_ids:
+                gt_lut[gid] = True
+        fn_mask = gt_lut[g_map]
+        color_layer[fn_mask] = (40.0, 120.0, 255.0)
+        mask_any |= fn_mask
+
+    # Predicted cells: TP (Green) and FP (Red)
+    if n_preds > 0:
+        tp_lut = np.zeros(n_preds + 1, dtype=bool)
+        fp_lut = np.zeros(n_preds + 1, dtype=bool)
+        for pid in range(1, n_preds + 1):
+            if pid in tp_pred_ids:
+                tp_lut[pid] = True
+            else:
+                fp_lut[pid] = True
+        tp_mask = tp_lut[p_map]
+        fp_mask = fp_lut[p_map]
+        color_layer[fp_mask] = (240.0, 50.0, 50.0)
+        color_layer[tp_mask] = (40.0, 220.0, 80.0)
+        mask_any |= fp_mask | tp_mask
+
+    vis[mask_any] = (1.0 - alpha) * vis[mask_any] + alpha * color_layer[mask_any]
+    return np.clip(vis, 0, 255).astype(np.uint8)

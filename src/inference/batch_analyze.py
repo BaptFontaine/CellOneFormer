@@ -116,9 +116,14 @@ def main():
                 metrics = compute_challenge_benchmark_metrics_from_labels(label_matrix, gt_mask)
                 summary["gt_count"] = len(gt_ids)
                 summary["F1_50"] = round(float(metrics["F1_50"]), 4)
+                summary["Precision_50"] = round(float(metrics["Precision_50"]), 4)
+                summary["Recall_50"] = round(float(metrics["Recall_50"]), 4)
+                summary["PQ_50"] = round(float(metrics["PQ_50"]), 4)
                 summary["AP_50"] = round(float(metrics["AP_50"]), 4)
                 summary["AP_75"] = round(float(metrics["AP_75"]), 4)
                 summary["mean_f1"] = round(float(metrics["mean_f1"]), 4)
+                summary["splits"] = int(metrics["splits"])
+                summary["merges"] = int(metrics["merges"])
 
         summary_rows.append(summary)
 

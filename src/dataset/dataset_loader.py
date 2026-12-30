@@ -19,8 +19,8 @@ from src.dataset.tiler import load_microscopy_image, load_instance_mask
 def get_microscopy_augmentations(is_train: bool = True, image_size: int = 512) -> A.Compose:
     """
     Returns data augmentations tailored for multi-modality cell microscopy.
-    Cells are rotationally invariant; photometric transforms improve cross-modality generalization
-    (brightfield, fluorescence, phase-contrast, DIC).
+    Cells are rotationally invariant; photometric & intensity-inversion transforms
+    improve cross-modality generalization (brightfield, fluorescence, phase-contrast, DIC).
     """
     if is_train:
         return A.Compose([
@@ -28,17 +28,21 @@ def get_microscopy_augmentations(is_train: bool = True, image_size: int = 512) -
             A.HorizontalFlip(p=0.5),
             A.VerticalFlip(p=0.5),
             A.Affine(
-                scale=(0.85, 1.15),
+                scale=(0.70, 1.30),
                 translate_percent=(-0.06, 0.06),
                 rotate=(-45, 45),
                 interpolation=cv2.INTER_LINEAR,
                 mask_interpolation=cv2.INTER_NEAREST,
                 p=0.5,
             ),
+            A.InvertImg(p=0.25),
             A.RandomBrightnessContrast(brightness_limit=0.25, contrast_limit=0.25, p=0.5),
             A.RandomGamma(gamma_limit=(80, 120), p=0.3),
             A.CLAHE(clip_limit=2.0, tile_grid_size=(8, 8), p=0.15),
             A.ColorJitter(brightness=0.1, contrast=0.15, saturation=0.2, hue=0.08, p=0.3),
+            A.ChannelShuffle(p=0.15),
+            A.ToGray(p=0.15),
+            A.GaussianBlur(blur_limit=(3, 5), p=0.2),
             A.GaussNoise(p=0.25),
         ])
     return A.Compose([])
@@ -130,7 +134,9 @@ class CellOneFormerDataset(Dataset):
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         img_path = self.image_paths[idx]
-        image = load_microscopy_image(img_path)
+        # Tiles on disk are already normalized uint8 images; disable percentile_norm to avoid
+        # re-stretching dark tiles inconsistently relative to full-image inference.
+        image = load_microscopy_image(img_path, percentile_norm=False, apply_clahe=False)
 
         mask = None
         if self.masks_dir is not None:
@@ -192,13 +198,7 @@ class CellOneFormerDataset(Dataset):
 
                 unique_ids = np.unique(mask_resized)
                 instance_ids = unique_ids[unique_ids > 0]
-                if len(instance_ids) == 0 and self.is_train:
-                    # Fallback single small instance only if tile is completely empty
-                    fallback = np.zeros((h_pv, w_pv), dtype=np.float32)
-                    cv2.circle(fallback, (w_pv // 2, h_pv // 2), 12, 1.0, -1)
-                    item["mask_labels"] = torch.from_numpy(fallback).unsqueeze(0)
-                    item["class_labels"] = torch.ones(1, dtype=torch.long)
-                elif len(instance_ids) > 0:
+                if len(instance_ids) > 0:
                     bin_masks = (mask_resized[None, :, :] == instance_ids[:, None, None]).astype(np.float32)
                     item["mask_labels"] = torch.from_numpy(bin_masks)
                     item["class_labels"] = torch.ones(len(instance_ids), dtype=torch.long)

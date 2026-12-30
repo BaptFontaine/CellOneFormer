@@ -140,28 +140,70 @@ def infer_tiles_batched(
     batch_size: int,
     score_thresh: float,
     min_area: int,
-    max_area: Optional[int] = 8000,
+    max_area: Optional[int] = 25000,
     return_crops: bool = False,
 ) -> list:
-    """Runs batched GPU/CPU inference across overlapping tiles."""
+    """
+    Runs batched GPU/CPU inference across overlapping tiles.
+    Uses the exact same ImageNet/processor mean-std normalization as CellOneFormerDataset
+    so training and inference never diverge due to implicit HuggingFace resizing.
+    """
+    img_mean = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 1, 3)
+    img_std = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 1, 3)
+    rescale_factor = 1.0 / 255.0
+    cached_task_inputs = None
+
+    proc = getattr(model_module, "processor", None)
+    if proc is not None:
+        ip = getattr(proc, "image_processor", None)
+        if ip is not None:
+            if getattr(ip, "image_mean", None) is not None:
+                img_mean = np.array(ip.image_mean, dtype=np.float32).reshape(1, 1, 3)
+            if getattr(ip, "image_std", None) is not None:
+                img_std = np.array(ip.image_std, dtype=np.float32).reshape(1, 1, 3)
+            if getattr(ip, "rescale_factor", None) is not None:
+                rescale_factor = float(ip.rescale_factor)
+        tok = getattr(proc, "tokenizer", None)
+        if tok is not None:
+            task_seq_len = getattr(proc, "task_seq_len", 77)
+            cached_task_inputs = tok(
+                [f"the task is {task_key}"],
+                padding="max_length",
+                max_length=task_seq_len,
+                return_tensors="pt",
+            )["input_ids"].to(device)
+
     tile_results = []
     with torch.inference_mode():
         for start_idx in range(0, len(tiles), batch_size):
             batch_tiles = tiles[start_idx : start_idx + batch_size]
-            pil_imgs = [Image.fromarray(t["image"]) for t in batch_tiles]
             target_sizes = [(t["image"].shape[0], t["image"].shape[1]) for t in batch_tiles]
 
-            inputs = model_module.processor(
-                images=pil_imgs,
-                task_inputs=[task_key] * len(pil_imgs),
-                return_tensors="pt",
-            )
-            device_inputs = {
-                k: v.to(device) if isinstance(v, torch.Tensor) else v
-                for k, v in inputs.items()
-            }
+            pv_list = []
+            pm_list = []
+            for t in batch_tiles:
+                arr = t["image"]
+                if arr.ndim == 2:
+                    arr = np.stack([arr] * 3, axis=-1)
+                elif arr.shape[-1] > 3:
+                    arr = arr[..., :3]
+                norm = (arr.astype(np.float32) * rescale_factor - img_mean) / img_std
+                pv_list.append(torch.from_numpy(np.ascontiguousarray(norm.transpose(2, 0, 1))))
+                pm_list.append(torch.ones((arr.shape[0], arr.shape[1]), dtype=torch.long))
 
-            outputs = model_module(**device_inputs)
+            pixel_values = torch.stack(pv_list).to(device, non_blocking=True)
+            pixel_mask = torch.stack(pm_list).to(device, non_blocking=True)
+            task_inputs = (
+                cached_task_inputs.repeat(len(batch_tiles), 1)
+                if cached_task_inputs is not None
+                else None
+            )
+
+            outputs = model_module(
+                pixel_values=pixel_values,
+                pixel_mask=pixel_mask,
+                task_inputs=task_inputs,
+            )
             post_processed = model_module.post_process_instances(
                 outputs,
                 target_sizes=target_sizes,
@@ -219,7 +261,7 @@ def predict_full_image(
     bs = int(batch_size or cfg["inference"].get("batch_size", 4))
     s_th = float(score_thresh if score_thresh is not None else cfg["inference"].get("score_threshold", 0.25))
     min_a = int(min_area if min_area is not None else cfg["data"].get("min_cell_area", 15))
-    max_a = int(max_area if max_area is not None else cfg["data"].get("max_cell_area", 8000))
+    max_a = int(max_area if max_area is not None else cfg["data"].get("max_cell_area", 25000))
     st_iou = float(stitch_iou if stitch_iou is not None else cfg["inference"].get("iou_threshold_stitch", 0.5))
     gaussian_seam = bool(cfg["inference"].get("gaussian_seam_weighting", True))
     tta = bool(use_tta if use_tta is not None else cfg["inference"].get("tta", False))
@@ -233,9 +275,11 @@ def predict_full_image(
     tile_results = infer_tiles_batched(
         tiles, model_module, device, task_key, bs, s_th, min_a, max_a, return_crops=True
     )
+    for res in tile_results:
+        res["view_id"] = 0
 
     if tta:
-        for flip_mode in ("hflip", "vflip"):
+        for view_idx, flip_mode in enumerate(("hflip", "vflip"), start=1):
             flipped_img = np.fliplr(image).copy() if flip_mode == "hflip" else np.flipud(image).copy()
             f_tiles = tiler.tile_image_and_mask(flipped_img)
             f_results = infer_tiles_batched(
@@ -262,7 +306,7 @@ def predict_full_image(
                             inv_masks.append((vh - cy2, vh - cy1, cx1, cx2, np.flipud(sub)))
                     else:
                         inv_masks.append(np.fliplr(m[:vh, :vw]) if flip_mode == "hflip" else np.flipud(m[:vh, :vw]))
-                    inv_scores.append(sc * 0.95)
+                    inv_scores.append(sc)
                 if flip_mode == "hflip":
                     inv_coords = (y1, y1 + vh, orig_w - (x1 + vw), orig_w - x1)
                 else:
@@ -271,6 +315,7 @@ def predict_full_image(
                     "masks": inv_masks,
                     "scores": inv_scores,
                     "coords": inv_coords,
+                    "view_id": view_idx,
                 })
 
     stitcher = TileStitcher(
@@ -278,6 +323,7 @@ def predict_full_image(
         min_area=min_a,
         max_area=max_a,
         gaussian_seam_weighting=gaussian_seam,
+        tile_overlap=overlap,
     )
     return stitcher.stitch_tile_predictions(orig_h, orig_w, tile_results, return_masks=return_masks)
 
